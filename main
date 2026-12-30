@@ -1,0 +1,483 @@
+-- Sovereign internal — aimbot + no recoil (executor Lua)
+-- RMB = aimbot, LMB = free-aim no recoil.
+-- Written for executors with standard UserInputService / RenderStepped APIs.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+
+local lp = Players.LocalPlayer
+local cam = workspace.CurrentCamera
+
+-- Kill the previous execution's connections/GUI before starting again.
+if getgenv then
+    local old = getgenv().SovereignInternal
+    if old then
+        pcall(function()
+            for _, c in ipairs(old.conns or {}) do pcall(function() c:Disconnect() end) end
+            if old.esp then for _, d in ipairs(old.esp) do pcall(function() d:Remove() end) end end
+            if old.highlights then for _, h in pairs(old.highlights) do pcall(function() h:Destroy() end) end end
+        end)
+        getgenv().SovereignInternal = nil
+    end
+end
+local conns = {}
+-- Remove any leftover menu even if getgenv was unavailable.
+do
+    local par = (gethui and gethui()) or lp:FindFirstChild("PlayerGui")
+    if par then
+        local oldgui = par:FindFirstChild("SovereignInternalMenu")
+        if oldgui then oldgui:Destroy() end
+    end
+end
+
+local CFG = {
+    AimEnabled = true,
+    AimKey = Enum.UserInputType.MouseButton2,
+    AimFovDeg = 22,          -- target cone around crosshair (degrees)
+    AimSmooth = 0.35,        -- 1 = instant snap, lower = smoother
+    AimMaxDistance = 600,
+    IgnoreDead = true,
+    IgnoreTeammates = true,
+    TeammateSpawnRadius = 30,
+    NoRecoil = true,
+    ESP = true,
+    FireKey = Enum.UserInputType.MouseButton1,
+}
+
+-- Hidden remote rigs have no Player.Character link, so remember which models
+-- first appeared around our spawn and treat those as teammates for the round.
+local friendly = setmetatable({}, { __mode = "k" })
+local seenTeam = setmetatable({}, { __mode = "k" })
+local lastLocalChar = nil
+local teamAnchor = nil
+
+local function rootOf(model)
+    return model:FindFirstChild("HumanoidRootPart")
+        or model:FindFirstChild("Head")
+        or model:FindFirstChild("Torso")
+end
+
+local function updateTeamAnchor()
+    local ch = lp.Character
+    if ch ~= lastLocalChar then
+        lastLocalChar = ch
+        teamAnchor = nil
+    end
+    if not teamAnchor and ch then
+        local r = rootOf(ch)
+        if r and r:IsA("BasePart") then teamAnchor = r.Position end
+    end
+    if teamAnchor and ch then
+        local r = rootOf(ch)
+        if r and r:IsA("BasePart") then
+            -- Keep the original spawn anchor while alive; refresh only on respawn.
+            if (r.Position - teamAnchor).Magnitude > 500 then teamAnchor = r.Position end
+        end
+    end
+end
+
+local held = {}
+local gainYaw = 0.0022
+local gainPitch = 0.0022
+local yaw, pitch = nil, nil
+local controlled = false
+local lastCamCF = nil
+local lastPrint = 0
+
+table.insert(conns, UIS.InputBegan:Connect(function(input, processed)
+    held[input.UserInputType] = true
+end))
+table.insert(conns, UIS.InputEnded:Connect(function(input, processed)
+    held[input.UserInputType] = false
+end))
+
+local function clamp(v, a, b) if v < a then return a elseif v > b then return b end return v end
+local function wrap(a) return (a + math.pi) % (2 * math.pi) - math.pi end
+
+local function camYawPitch(cf)
+    local l = cf.LookVector
+    return math.atan2(-l.X, -l.Z), math.asin(clamp(l.Y, -1, 1))
+end
+
+local function buildCF(pos, y, p)
+    local cp = math.cos(p)
+    local dir = Vector3.new(-math.sin(y) * cp, math.sin(p), -math.cos(y) * cp)
+    return CFrame.new(pos, pos + dir)
+end
+
+local function hasDeadAttribute(inst)
+    local ok, attrs = pcall(function() return inst:GetAttributes() end)
+    if not ok or type(attrs) ~= "table" then return false end
+    for k, v in pairs(attrs) do
+        local key = string.lower(tostring(k))
+        if v == true and (key:find("dead") or key:find("corpse") or key:find("ragdoll")) then
+            return true
+        end
+        if type(v) == "number" and v <= 0 and (key:find("health") or key:find("hp")) then
+            return true
+        end
+        if type(v) == "string" and (v:lower() == "dead" or v:lower() == "corpse") then
+            return true
+        end
+    end
+    return false
+end
+
+local function isDead(model, hum)
+    if not hum then return true end
+    if hum.Health <= 0.01 then return true end
+    if hasDeadAttribute(hum) or hasDeadAttribute(model) then return true end
+    local stateOk, state = pcall(function() return hum:GetState() end)
+    if stateOk and (state == Enum.HumanoidStateType.Dead or state == Enum.HumanoidStateType.Physics) then
+        return true
+    end
+    -- A living prone player also sits low; no pose check here.
+    return false
+end
+
+local function isTeammate(model)
+    if not CFG.IgnoreTeammates then return false end
+    if friendly[model] then return true end
+    local p = Players:GetPlayerFromCharacter(model)
+    if p then
+        if p == lp then return true end
+        local ok, same = pcall(function()
+            if p.Team ~= nil and lp.Team ~= nil then return p.Team == lp.Team end
+            return p.TeamColor == lp.TeamColor
+        end)
+        if ok and same then return true end
+    end
+    -- Generic attribute / value team markers games commonly use.
+    local myTeam = nil
+    pcall(function() myTeam = lp:GetAttribute("Team") or lp:GetAttribute("TeamId") or lp:GetAttribute("TeamName") end)
+    local mTeam = nil
+    pcall(function() mTeam = model:GetAttribute("Team") or model:GetAttribute("TeamId") or model:GetAttribute("TeamName") end)
+    if myTeam ~= nil and mTeam ~= nil and myTeam == mTeam then return true end
+
+    -- Spawn-area classification for renamed rigs with no player link.
+    if not seenTeam[model] then
+        seenTeam[model] = true
+        local myChar = lp.Character
+        local myRoot = myChar and rootOf(myChar)
+        local r = rootOf(model)
+        if teamAnchor and myRoot and r and r:IsA("BasePart") then
+            local dLocal = (r.Position - myRoot.Position).Magnitude
+            local dAnchor = (r.Position - teamAnchor).Magnitude
+            if dLocal < CFG.TeammateSpawnRadius or dAnchor < CFG.TeammateSpawnRadius then
+                friendly[model] = true
+            end
+        end
+    end
+    return friendly[model] == true
+end
+
+-- Refresh the humanoid list twice a second instead of walking the whole
+-- Workspace every render frame (that was the lag).
+local candidates = {}
+local lastScan = 0
+local function refreshCandidates()
+    lastScan = tick()
+    local list = {}
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("Humanoid") then
+            local m = d.Parent
+            if m then table.insert(list, { model = m, hum = d }) end
+        end
+    end
+    candidates = list
+end
+
+local function findTarget(camPos, lookDir)
+    updateTeamAnchor()
+    if #candidates == 0 or tick() - lastScan > 0.5 then refreshCandidates() end
+    local best, bestDot = nil, math.cos(math.rad(CFG.AimFovDeg))
+    local localChar = lp.Character
+    for _, e in ipairs(candidates) do
+        local d, model = e.hum, e.model
+        if d.Parent and model ~= localChar then
+            if not (CFG.IgnoreDead and isDead(model, d)) and not isTeammate(model) then
+                local part = model:FindFirstChild("Head")
+                    or model:FindFirstChild("HumanoidRootPart")
+                    or model:FindFirstChild("Torso")
+                if part and part:IsA("BasePart") then
+                    local delta = part.Position - camPos
+                    local dist = delta.Magnitude
+                    if dist > 1 and dist <= CFG.AimMaxDistance then
+                        local dot = delta.Unit:Dot(lookDir)
+                        if dot > bestDot then
+                            bestDot = dot
+                            best = part.Position
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- Red body highlight via Roblox Highlight instances (AlwaysOnTop = visible through walls).
+local highlights = {}
+local function updateESP()
+    local localChar = lp.Character
+    if not CFG.ESP then
+        for _, h in pairs(highlights) do pcall(function() h.Enabled = false end) end
+        return
+    end
+    if #candidates == 0 or tick() - lastScan > 0.5 then refreshCandidates() end
+    local seen = {}
+    for _, e in ipairs(candidates) do
+        local d, model = e.hum, e.model
+        if d.Parent and model ~= localChar and not (CFG.IgnoreDead and isDead(model, d)) and not isTeammate(model) then
+            local h = highlights[model]
+            if not h or h.Parent ~= model then
+                local ok, made = pcall(function()
+                    local hl = Instance.new("Highlight")
+                    hl.Name = "_int_hl"
+                    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                    hl.FillColor = Color3.fromRGB(255, 0, 0)
+                    hl.FillTransparency = 0.35
+                    hl.OutlineColor = Color3.fromRGB(255, 0, 0)
+                    hl.OutlineTransparency = 0
+                    hl.Parent = model
+                    return hl
+                end)
+                h = ok and made or nil
+                highlights[model] = h
+            end
+            if h then
+                pcall(function() h.Enabled = true end)
+                seen[model] = true
+            end
+        end
+    end
+    for model, h in pairs(highlights) do
+        if not seen[model] then
+            if h then pcall(function() h.Enabled = false end) end
+            if not model.Parent then highlights[model] = nil end
+        end
+    end
+end
+
+local conn
+conn = RunService.RenderStepped:Connect(function(dt)
+    if not cam or not cam.Parent then
+        cam = workspace.CurrentCamera
+        return
+    end
+
+    local md = Vector2.new(0, 0)
+    pcall(function() md = UIS:GetMouseDelta() end)
+
+    local nowCF = cam.CFrame
+    local liveYaw, livePitch = camYawPitch(nowCF)
+
+    local firing = CFG.NoRecoil and held[CFG.FireKey] == true
+    local aiming = CFG.AimEnabled and held[CFG.AimKey] == true
+
+    if not yaw then yaw, pitch = liveYaw, livePitch end
+
+    if not firing and not aiming and lastCamCF then
+        -- Learn radians-per-mouse-count from normal camera movement.
+        local prevYaw, prevPitch = camYawPitch(lastCamCF)
+        local dY = wrap(liveYaw - prevYaw)
+        local dP = livePitch - prevPitch
+        if math.abs(md.X) > 1 and math.abs(dY) > 1e-5 then
+            local g = clamp(-dY / md.X, 0.0002, 0.05)
+            gainYaw = gainYaw * 0.9 + g * 0.1
+        end
+        if math.abs(md.Y) > 1 and math.abs(dP) > 1e-5 then
+            local g = clamp(-dP / md.Y, 0.0002, 0.05)
+            gainPitch = gainPitch * 0.9 + g * 0.1
+        end
+    end
+
+    if firing or aiming then
+        if not controlled then
+            controlled = true
+            yaw, pitch = liveYaw, livePitch
+        end
+
+        -- Player mouse movement always applies, even while firing.
+        yaw = yaw - md.X * gainYaw
+        pitch = clamp(pitch - md.Y * gainPitch, -1.45, 1.45)
+
+        if aiming then
+            local lookDir = Vector3.new(-math.sin(yaw) * math.cos(pitch), math.sin(pitch), -math.cos(yaw) * math.cos(pitch))
+            local target = findTarget(nowCF.Position, lookDir)
+            if target then
+                local delta = target - nowCF.Position
+                if delta.Magnitude > 0.01 then
+                    local dir = delta.Unit
+                    local ty = math.atan2(-dir.X, -dir.Z)
+                    local tp = math.asin(clamp(dir.Y, -1, 1))
+                    local a = clamp(CFG.AimSmooth * (dt * 60), 0, 1)
+                    yaw = yaw + wrap(ty - yaw) * a
+                    pitch = pitch + (tp - pitch) * a
+                end
+            end
+        end
+
+        -- Our orientation wins over the game's recoil camera change.
+        cam.CFrame = buildCF(nowCF.Position, yaw, pitch)
+    else
+        controlled = false
+    end
+
+    lastCamCF = cam.CFrame
+    pcall(updateESP)
+end)
+table.insert(conns, conn)
+
+
+-- ===================== Small menu =====================
+local guiParent = (gethui and gethui()) or lp:WaitForChild("PlayerGui")
+local old = guiParent:FindFirstChild("SovereignInternalMenu")
+if old then old:Destroy() end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "SovereignInternalMenu"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = guiParent
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, 230, 0, 378)
+frame.Position = UDim2.new(1, -250, 0, 70)
+frame.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
+frame.BackgroundTransparency = 0.06
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 8)
+corner.Parent = frame
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, 0, 0, 28)
+title.BackgroundColor3 = Color3.fromRGB(30, 30, 42)
+title.BorderSizePixel = 0
+title.Text = "Internal  |  F2 hide"
+title.TextColor3 = Color3.fromRGB(235, 235, 245)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.Parent = frame
+
+local titleCorner = Instance.new("UICorner")
+titleCorner.CornerRadius = UDim.new(0, 8)
+titleCorner.Parent = title
+
+local dragging, dragStart, startPos = false, nil, nil
+title.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true
+        dragStart = input.Position
+        startPos = frame.Position
+    end
+end)
+table.insert(conns, UIS.InputChanged:Connect(function(input)
+    if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local d = input.Position - dragStart
+        frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+    end
+end))
+table.insert(conns, UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+end))
+
+local y = 36
+local function addToggle(label, key)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -16, 0, 26)
+    b.Position = UDim2.new(0, 8, 0, y)
+    b.BorderSizePixel = 0
+    b.TextColor3 = Color3.fromRGB(240, 240, 245)
+    b.Font = Enum.Font.Gotham
+    b.TextSize = 13
+    b.AutoButtonColor = false
+    b.Parent = frame
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 5)
+    c.Parent = b
+    local function refresh()
+        b.Text = label .. ":  " .. (CFG[key] and "ON" or "OFF")
+        b.BackgroundColor3 = CFG[key] and Color3.fromRGB(34, 110, 70) or Color3.fromRGB(48, 48, 60)
+    end
+    refresh()
+    b.MouseButton1Click:Connect(function()
+        CFG[key] = not CFG[key]
+        refresh()
+    end)
+    y = y + 30
+end
+
+local function addNumber(label, key, step, lo, hi, fmt)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -16, 0, 26)
+    row.Position = UDim2.new(0, 8, 0, y)
+    row.BackgroundColor3 = Color3.fromRGB(32, 32, 42)
+    row.BorderSizePixel = 0
+    row.Parent = frame
+    local rc = Instance.new("UICorner")
+    rc.CornerRadius = UDim.new(0, 5)
+    rc.Parent = row
+
+    local lab = Instance.new("TextLabel")
+    lab.Size = UDim2.new(0, 110, 1, 0)
+    lab.Position = UDim2.new(0, 8, 0, 0)
+    lab.BackgroundTransparency = 1
+    lab.TextColor3 = Color3.fromRGB(230, 230, 238)
+    lab.Font = Enum.Font.Gotham
+    lab.TextSize = 13
+    lab.TextXAlignment = Enum.TextXAlignment.Left
+    lab.Parent = row
+
+    local minus = Instance.new("TextButton")
+    minus.Size = UDim2.new(0, 26, 0, 22)
+    minus.Position = UDim2.new(1, -118, 0, 2)
+    minus.Text = "-"
+    minus.Parent = row
+
+    local plus = Instance.new("TextButton")
+    plus.Size = UDim2.new(0, 26, 0, 22)
+    plus.Position = UDim2.new(1, -30, 0, 2)
+    plus.Text = "+"
+    plus.Parent = row
+
+    local function refresh()
+        lab.Text = string.format("%s: " .. fmt, label, CFG[key])
+    end
+    local function change(dir)
+        CFG[key] = math.clamp(CFG[key] + step * dir, lo, hi)
+        refresh()
+    end
+    minus.MouseButton1Click:Connect(function() change(-1) end)
+    plus.MouseButton1Click:Connect(function() change(1) end)
+    refresh()
+    y = y + 30
+end
+
+addToggle("Aimbot (RMB)", "AimEnabled")
+addToggle("No recoil (LMB)", "NoRecoil")
+addToggle("Ignore dead bodies", "IgnoreDead")
+addToggle("Ignore teammates", "IgnoreTeammates")
+addToggle("Walls (ESP)", "ESP")
+addNumber("FOV", "AimFovDeg", 5, 5, 90, "%.0f deg")
+addNumber("Smooth", "AimSmooth", 0.05, 0.05, 1.0, "%.2f")
+addNumber("Max dist", "AimMaxDistance", 50, 50, 1500, "%.0f")
+
+local function isTypingInExecutor()
+    local ok, focused = pcall(function() return UIS:GetFocusedTextBox() end)
+    return ok and focused ~= nil
+end
+table.insert(conns, UIS.InputBegan:Connect(function(input, processed)
+    if processed or isTypingInExecutor() then return end
+    if input.KeyCode == Enum.KeyCode.F2 then
+        gui.Enabled = not gui.Enabled
+    end
+end))
+
+if getgenv then getgenv().SovereignInternal = { conns = conns, gui = gui, highlights = highlights } end
+print("[sovereign_internal] loaded: RMB aimbot, LMB free-aim no recoil")
